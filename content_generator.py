@@ -197,19 +197,41 @@ def make_id(title: str, existing: set) -> str:
     return candidate
 
 
-def pick_topic(topics: list, curiosities: list) -> str:
-    used_titles = {c["title"].lower() for c in curiosities}
+def known_items(curiosities: list) -> list[dict]:
+    """Everything we must not repeat: real Facebook posts + items waiting in the queue."""
+    import topic_guard
+    log = []
+    log_path = BASE_DIR / "posted" / "posted_log.json"
+    if log_path.exists():
+        with open(log_path, encoding="utf-8") as fh:
+            log = json.load(fh)
+    history = topic_guard.build_history(curiosities, log)
+    posted_ids = {e.get("id") for e in log}
+    for c in curiosities:
+        if c["id"] not in posted_ids and not c.get("skipped"):
+            history.append({
+                "id": c["id"], "title": c.get("title", ""), "subject": c.get("subject", ""),
+                "image_text": c.get("image_text", ""),
+                "text": topic_guard.snippet(c.get("caption", "")),
+            })
+    return history
+
+
+def pick_topic(topics: list, curiosities: list, tried: set | None = None) -> str:
+    """Random topic from topics.json that was never used and doesn't look like a known item."""
+    import random
+    import topic_guard
+    tried = tried or set()
+    used = {topic_guard.fold(c.get("topic", "")) for c in curiosities if c.get("topic")}
+    used |= {topic_guard.fold(c.get("title", "")) for c in curiosities}
+    known = known_items(curiosities)
     unused = [
         t for t in topics
-        if t.lower() not in used_titles
-        and not any(t.lower() in c.get("caption", "").lower()[:100] for c in curiosities)
+        if topic_guard.fold(t) not in used
+        and t not in tried
+        and not topic_guard.lexical_match({"title": t}, known)
     ]
-    import random
-    if not unused:
-        unused = [t for t in topics if t.lower() not in used_titles]
-    if unused:
-        return random.choice(unused)
-    return None
+    return random.choice(unused) if unused else None
 
 
 DISCOVER_TOPICS_PROMPT = (
@@ -229,8 +251,10 @@ DISCOVER_TOPICS_PROMPT = (
 
 def discover_topics(client: OpenAI, curiosities: list, count: int = 20) -> list[str]:
     """Ask GPT to discover fresh, fascinating topics we haven't covered yet."""
-    used_titles = sorted({c.get("title", "") for c in curiosities if c.get("title")})
-    used_summary = ", ".join(used_titles[-80:]) or "niciunul"
+    # Real posted + queued titles (the old code sent 80 alphabetically-last titles,
+    # so GPT kept proposing topics that were already posted).
+    known = known_items(curiosities)
+    used_summary = ", ".join(k["title"] for k in known[-400:] if k.get("title")) or "niciunul"
     print(f"  [GPT] Discovering {count} new topics ...", flush=True)
 
     resp = client.chat.completions.create(
@@ -354,13 +378,29 @@ def generate_curiosities(count: int = 1, topic: str = None) -> list:
     existing    = {c["id"] for c in curiosities}
     new_entries = []
 
+    import topic_guard
+    tried: set = set()
+    discovered = False
+
     for i in range(count):
-        chosen = topic if topic else pick_topic(topics, curiosities + new_entries)
-        if chosen is None:
-            print(f"\n[{i+1}/{count}] Topic list exhausted — asking AI to discover new ones...")
-            fresh = discover_topics(client, curiosities + new_entries, count=20)
-            topics = load_topics()
-            chosen = pick_topic(topics, curiosities + new_entries)
+        chosen = None
+        for _ in range(6):   # a few tries to find a topic that is really new
+            cand = topic if topic else pick_topic(topics, curiosities + new_entries, tried)
+            if cand is None and not topic and not discovered:
+                print(f"\n[{i+1}/{count}] Topic list exhausted — asking AI to discover new ones...")
+                discover_topics(client, curiosities + new_entries, count=20)
+                discovered = True
+                topics = load_topics()
+                cand = pick_topic(topics, curiosities + new_entries, tried)
+            if cand is None:
+                break
+            tried.add(cand)
+            dup, reason = topic_guard.check({"title": cand}, known_items(curiosities + new_entries), client)
+            if dup and not topic:
+                print(f"  [SKIP topic] {cand} — {reason}")
+                continue
+            chosen = cand
+            break
         if chosen is None:
             print(f"  [SKIP] Could not find a new topic")
             continue
@@ -385,6 +425,7 @@ def generate_curiosities(count: int = 1, topic: str = None) -> list:
                 # Build entry
                 entry = {
                     "id":           entry_id,
+                    "topic":        chosen,
                     "title":        gpt_data["title"],
                     "image_text":   gpt_data["image_text"],
                     "caption":      gpt_data["caption"],

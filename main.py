@@ -186,123 +186,65 @@ def posts_today() -> int:
     return count
 
 
-STOPWORDS = {
-    "acest", "aceasta", "aceasta", "care", "pentru", "dintr", "dintre", "este",
-    "sunt", "poate", "pot", "peste", "unde", "cum", "cel", "cea", "cele", "mai",
-    "decat", "doar", "foarte", "atunci", "acum", "tot", "toate", "unei", "unui",
-    "this", "that", "with", "from", "have", "been", "were", "their", "about",
-    "stiai", "curiozitate", "natura", "lumea", "oamenii", "cercetatorii",
-    "intrebat", "vreodata", "exemplu", "uimitor", "fascinant", "incredib",
-    "descoper", "transform", "specii",
-}
+# ── Duplicate protection (see topic_guard.py) ─────────────────────────────────
 
-ZOMBIE_HOST_STEMS = {"zombi", "zombie"}
-ZOMBIE_TOPIC_STEMS = {"furnic", "ciuper", "parazi", "ophio", "cordyc"}
+import topic_guard
+from topic_guard import topic_stems, is_zombie_host_story as _is_zombie_host_story
+
+MAX_DUP_CHECKS = int(os.getenv("MAX_DUP_CHECKS", "60"))  # GPT checks per run, bounds cost
 
 
-def _fold(text: str) -> str:
-    text = unicodedata.normalize("NFD", text or "")
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Mn")
-    return text.lower()
+def load_posted_log() -> list[dict]:
+    if not POSTED_LOG.exists():
+        return []
+    with open(POSTED_LOG, encoding="utf-8") as fh:
+        return json.load(fh)
 
 
-def _stems(text: str) -> set[str]:
-    words = re.findall(r"[a-z0-9]{4,}", _fold(text))
-    stems = set()
-    for word in words:
-        if word in STOPWORDS:
-            continue
-        stems.add(word[:6] if len(word) >= 6 else word)
-    return stems
-
-
-def topic_stems(item: dict) -> set[str]:
-    return _stems(item.get("title", "") + " " + item.get("image_text", ""))
-
-
-def _is_zombie_host_story(item: dict) -> bool:
-    blob = topic_stems(item) | _stems((item.get("caption") or "")[:180])
-    return bool(blob & ZOMBIE_HOST_STEMS) and bool(blob & ZOMBIE_TOPIC_STEMS)
-
-
-def is_similar_topic(candidate: dict, posted_items: list[dict]) -> bool:
-    cand_title = _stems(candidate.get("title", ""))
-    cand = topic_stems(candidate)
-    cand_zombie = _is_zombie_host_story(candidate)
-    for posted in posted_items:
-        posted_title = _stems(posted.get("title", ""))
-        if len(cand_title & posted_title) >= 2:
-            return True
-        if cand_zombie and _is_zombie_host_story(posted):
-            return True
-        shared = cand & topic_stems(posted)
-        rare = {s for s in shared if len(s) >= 6}
-        if len(rare) >= 2 and len(shared) >= 3:
-            return True
-    return False
-
-
-def posted_topic_items(curiosities: list[dict]) -> list[dict]:
-    posted_ids = load_posted_ids()
-    items = []
-    for c in curiosities:
-        if c.get("posted") or c["id"] in posted_ids:
-            items.append(c)
-    return items
-
-
-def load_posted_titles() -> set[str]:
-    """Collect all titles that have been posted (from both log and curiosities)."""
-    titles = set()
-    if POSTED_LOG.exists():
-        with open(POSTED_LOG, encoding="utf-8") as fh:
-            for e in json.load(fh):
-                if e.get("title"):
-                    titles.add(e["title"].lower().strip())
-    with open(CURIOSITIES_FILE, encoding="utf-8") as fh:
-        for c in json.load(fh):
-            if c.get("posted") and c.get("title"):
-                titles.add(c["title"].lower().strip())
-    return titles
+def is_available(c: dict, posted_ids: set[str]) -> bool:
+    """Candidate = not really posted (per posted_log) and not skipped as a duplicate."""
+    return c["id"] not in posted_ids and not c.get("skipped")
 
 
 def available_unposted_count(curiosities: list[dict]) -> int:
-    posted_ids = load_posted_ids()
-    posted_titles = load_posted_titles()
-    posted_topics = posted_topic_items(curiosities)
-    count = 0
-    for c in curiosities:
-        if c.get("posted") or c["id"] in posted_ids:
-            continue
-        if c.get("title", "").lower().strip() in posted_titles:
-            continue
-        if is_similar_topic(c, posted_topics):
-            continue
-        count += 1
-    return count
+    """Cheap count (word check only) of queue items that look new."""
+    log = load_posted_log()
+    posted_ids = {e["id"] for e in log if e.get("id")}
+    history = topic_guard.build_history(curiosities, log)
+    return sum(
+        1 for c in curiosities
+        if is_available(c, posted_ids) and not topic_guard.lexical_match(c, history)
+    )
 
 
 def pick_next(curiosities: list[dict]) -> dict | None:
-    """Return the next unposted curiosity, skipping locked/recently-claimed/duplicate topics."""
-    posted_ids = load_posted_ids()
-    posted_titles = load_posted_titles()
-    posted_topics = posted_topic_items(curiosities)
+    """
+    Return the next queue item that is not a repeat of anything already posted.
+    Repeats are marked `skipped` (NOT `posted`), so they never pollute the
+    "already posted" set — only posted_log.json defines that.
+    """
+    log = load_posted_log()
+    posted_ids = {e["id"] for e in log if e.get("id")}
+    history = topic_guard.build_history(curiosities, log)
+    client = topic_guard.make_client()
+    gpt_checks = 0
+
     for c in curiosities:
-        if c.get("posted") or c["id"] in posted_ids:
-            continue
-        if c.get("title", "").lower().strip() in posted_titles:
-            print(f"[main] Skipping [{c['id']}] — title already posted: {c['title']}")
-            c["posted"] = True
-            continue
-        if is_similar_topic(c, posted_topics):
-            print(f"[main] Skipping [{c['id']}] — similar topic already posted: {c['title']}")
-            c["posted"] = True
+        if not is_available(c, posted_ids):
             continue
         if lock_should_skip(c["id"]):
-            print(
-                f"[main] Skipping [{c['id']}] — lock active "
-                "(previous run likely posted but failed to save state)"
-            )
+            print(f"[main] Skipping [{c['id']}] — lock active (previous run may have posted it)")
+            continue
+        use_gpt = client if gpt_checks < MAX_DUP_CHECKS else None
+        if use_gpt is None and client is not None:
+            print(f"[main] Reached {MAX_DUP_CHECKS} GPT checks this run — stopping search.")
+            return None
+        dup, reason = topic_guard.check(c, history, use_gpt)
+        if use_gpt is not None and not reason.startswith("similar to"):
+            gpt_checks += 1
+        if dup:
+            print(f"[main] Skipping [{c['id']}] {c['title']} — {reason}")
+            c["skipped"] = reason
             continue
         return c
     return None
@@ -324,7 +266,7 @@ def claim_next() -> None:
     item = pick_next(curiosities)
     save_curiosities(curiosities)
     if item is None:
-        print("[main] Nothing to claim — queue is empty or all remaining titles were already posted.")
+        print("[main] Nothing to claim — no new (non-duplicate) topic in the queue.")
         return
     write_lock(item["id"])
     print(f"[main] Claimed: [{item['id']}] {item['title']}")
@@ -394,19 +336,18 @@ def _already_on_facebook(item: dict) -> bool:
         import requests
         resp = requests.get(
             f"https://graph.facebook.com/v20.0/{PAGE_ID}/posts",
-            params={"access_token": ACCESS_TOKEN, "fields": "message", "limit": 40},
+            params={"access_token": ACCESS_TOKEN, "fields": "message", "limit": 100},
             timeout=15,
         )
         if not resp.ok:
             return False
         title_lower = (item.get("title") or "").lower().strip()
-        cand = topic_stems(item)
         for post in resp.json().get("data", []):
             msg = post.get("message") or ""
-            msg_lower = msg.lower()
-            if title_lower and title_lower in msg_lower:
+            if title_lower and title_lower in msg.lower():
                 return True
-            if _is_zombie_host_story(item) and _is_zombie_host_story({"title": "", "image_text": "", "caption": msg}):
+            fb_item = {"title": "", "image_text": msg[:250], "text": msg[:180]}
+            if topic_guard.lexical_match(item, [fb_item]):
                 return True
         return False
     except Exception as exc:
@@ -525,24 +466,24 @@ def run(dry_run: bool = False) -> None:
 
     # Refill queue with AI-generated content when running low
     curiosities = maybe_refill_queue(curiosities)
+    posted_ids = load_posted_ids()
 
-    # Use claimed topic from posting_lock.json if present (set by --claim step)
+    # Use the topic claimed by the --claim step (already duplicate-checked there)
     item = None
     lock = load_lock()
     if lock and lock.get("id"):
         item = find_by_id(curiosities, lock["id"])
-        if item and not item.get("posted") and item["id"] not in load_posted_ids():
+        if item and is_available(item, posted_ids):
             print(f"[main] Using claimed: [{item['id']}] {item['title']}")
+        else:
+            item = None
 
-    if not item or item.get("posted") or item["id"] in load_posted_ids():
-        item = pick_next(curiosities)
-        save_curiosities(curiosities)
-        if item:
-            write_lock(item["id"])
-
-    if item is None:
-        print("[main] All curiosities have been posted — generating fresh content...")
-        if OPENAI_KEY:
+    for _ in range(3):
+        if item is None:
+            item = pick_next(curiosities)
+            save_curiosities(curiosities)
+        if item is None and OPENAI_KEY:
+            print("[main] No new topic in the queue — generating fresh content...")
             try:
                 import content_generator
                 content_generator.generate_curiosities(count=GENERATE_BATCH_SIZE)
@@ -552,38 +493,23 @@ def run(dry_run: bool = False) -> None:
             except Exception as exc:
                 print(f"[main] Auto-generation failed: {exc}")
         if item is None:
-            print("[main] No new content available. Set OPENAI_API_KEY to auto-generate.")
+            print("[main] No new (non-duplicate) content available. Nothing posted.")
             return
 
-    print(f"[main] Selected: [{item['id']}] {item['title']}")
+        # Last safety net: is it already among the page's recent Facebook posts?
+        if not dry_run and _already_on_facebook(item):
+            print(f"[main] Skipping — '{item['title']}' is already on the page")
+            item["skipped"] = "already on Facebook"
+            save_curiosities(curiosities)
+            item = None
+            continue
+        break
+    else:
+        print("[main] Could not find a postable topic after 3 tries.")
+        return
 
-    # Check Facebook for recent duplicates before posting
-    if not dry_run and _already_on_facebook(item):
-        print(f"[main] Skipping — '{item['title']}' was already posted to Facebook recently")
-        item["posted"] = True
-        save_curiosities(curiosities)
-        item = pick_next(curiosities)
-        if item:
-            save_curiosities(curiosities)  # save any skipped-as-posted flags
-            write_lock(item["id"])
-            print(f"[main] New selection: [{item['id']}] {item['title']}")
-        else:
-            print("[main] No more unposted curiosities — generating fresh content...")
-            if OPENAI_KEY:
-                try:
-                    import content_generator
-                    content_generator.generate_curiosities(count=GENERATE_BATCH_SIZE)
-                    curiosities = load_curiosities()
-                    item = pick_next(curiosities)
-                    save_curiosities(curiosities)
-                except Exception as exc:
-                    print(f"[main] Auto-generation failed: {exc}")
-                    item = None
-            if item is None:
-                print("[main] No more unposted curiosities available.")
-                return
-            write_lock(item["id"])
-            print(f"[main] New selection: [{item['id']}] {item['title']}")
+    write_lock(item["id"])
+    print(f"[main] Selected: [{item['id']}] {item['title']}")
 
     ensure_image_text(item, curiosities)
 
@@ -625,6 +551,7 @@ def run(dry_run: bool = False) -> None:
         "posted_at":   datetime.now().isoformat(),
         "fb_post_id":  result.get("post_id") or result.get("id"),
         "image_file":  img_name,
+        "subject":     item.get("subject", ""),
     })
     clear_lock()
     print(f"[main] Done ✓  ({item['title']})")
